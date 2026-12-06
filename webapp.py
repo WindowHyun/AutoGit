@@ -55,6 +55,18 @@ MAX_REJECT_LOGS = 20  # 거부한 요청을 기록하는 최대 횟수(실행 1�
 CHECK_INTERVALS = (30, 60, 180, 360)
 
 
+PICK_FOLDER_FLAG = "--pick-folder"
+_PICK_FOLDER_CODE = (  # argv: [프로그램, 제목, 시작 폴더]
+    "import sys, ctypes, tkinter as tk\n"
+    "from tkinter import filedialog\n"
+    "try: ctypes.windll.shcore.SetProcessDpiAwareness(1)\n"
+    "except Exception: pass\n"
+    "r = tk.Tk(); r.withdraw(); r.attributes('-topmost', True)\n"
+    "d = filedialog.askdirectory(title=sys.argv[1], initialdir=sys.argv[2] or None, mustexist=False)\n"
+    "sys.stdout.buffer.write((d or '').encode('utf-8'))\n"
+)
+
+
 class ApiError(Exception):
     def __init__(self, status: int, message: str):
         super().__init__(message)
@@ -615,10 +627,14 @@ class Engine:
         log.info("스캔 %s: 저장소 %d개, %.1f초", "중지" if cancelled else "완료", len(found), time.time() - t0)
         with self.lock:
             if replace and not cancelled:
-                keep = {os.path.normcase(p) for p in found}
+                # 스캔한 폴더 밖에 직접 추가·clone 한 저장소는 이번 스캔이 보지 못했을 뿐이므로 지우지 않는다
+                outside = [p for p in self.cfg["repos"] if os.path.isdir(p) and os.path.normcase(p) not in ignored
+                           and not any(Path(p).is_relative_to(r) for r in roots)]
+                kept = sorted({os.path.normcase(p): p for p in [*found, *outside]}.values(), key=str.lower)
+                keep = {os.path.normcase(p) for p in kept}
                 for p in [p for p in self.rows if os.path.normcase(p) not in keep]:
                     self.rows.pop(p)
-                self.cfg["repos"] = list(found)
+                self.cfg["repos"] = kept
             else:
                 merged = {os.path.normcase(p): p for p in self.cfg["repos"]}
                 merged.update({os.path.normcase(p): p for p in found})
@@ -719,7 +735,8 @@ class Engine:
 
     def history(self) -> list[dict]:
         items = core.load_history()[:80]
-        checks = list(self.light_pool.map(core.can_undo, items))
+        memo: dict = {}  # 같은 저장소의 현재 브랜치·HEAD 는 한 번만 조회
+        checks = list(self.light_pool.map(lambda e: core.can_undo(e, memo), items))
         return [{**e, "canUndo": ok, "why": why} for e, (ok, why) in zip(items, checks)]
 
     # ------------------------------------------------------------------ 열기
@@ -754,18 +771,13 @@ class Engine:
     @staticmethod
     def pick_folder(title: str = "폴더 선택", initial: str = "") -> str:
         """Windows 폴더 선택 창(별도 프로세스의 tkinter). 취소하면 빈 문자열."""
-        py = Path(sys.executable)
-        exe = py.with_name("python.exe") if py.with_name("python.exe").exists() else py
-        code = (
-            "import sys, ctypes, tkinter as tk\n"
-            "from tkinter import filedialog\n"
-            "try: ctypes.windll.shcore.SetProcessDpiAwareness(1)\n"
-            "except Exception: pass\n"
-            "r = tk.Tk(); r.withdraw(); r.attributes('-topmost', True)\n"
-            "d = filedialog.askdirectory(title=sys.argv[1], initialdir=sys.argv[2] or None, mustexist=False)\n"
-            "sys.stdout.buffer.write((d or '').encode('utf-8'))\n"
-        )
-        _, out, _ = core.run_cmd([str(exe), "-c", code, title, initial], timeout=600)
+        if getattr(sys, "frozen", False):  # exe 에서는 sys.executable 이 AutoGit.exe 라서 `-c` 를 쓸 수 없다 → 자기 자신을 전용 인자로 다시 실행
+            cmd = [sys.executable, PICK_FOLDER_FLAG, title, initial]
+        else:
+            py = Path(sys.executable)
+            exe = py.with_name("python.exe") if py.with_name("python.exe").exists() else py
+            cmd = [str(exe), "-c", _PICK_FOLDER_CODE, title, initial]
+        _, out, _ = core.run_cmd(cmd, timeout=600)
         return os.path.normpath(out) if out else ""
 
     # ------------------------------------------------------------------ Windows 연동
@@ -1008,6 +1020,8 @@ class Handler(BaseHTTPRequestHandler):
         except ApiError as exc:
             self._json({"error": exc.message}, exc.status)
         except (ValueError, KeyError, TypeError) as exc:
+            # 요청이 잘못된 경우와 서버 코드의 버그가 같은 예외로 나오므로, 나중에 구분할 수 있게 기록은 남긴다
+            http_log.warning("잘못된 요청 %s %s: %s: %s", self.command, self.path.split("?")[0][:80], type(exc).__name__, exc, exc_info=True)
             self._json({"error": f"잘못된 요청: {exc}"}, 400)
         except Exception as exc:  # 서버 오류는 JSON 으로 알려 화면이 멈추지 않게
             http_log.exception("API 오류 %s %s", self.command, self.path.split("?")[0][:80])
@@ -1216,6 +1230,12 @@ def _background(argv: list[str]) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == [PICK_FOLDER_FLAG] and len(argv) == 3:  # exe 의 폴더 선택 도우미 호출: 창이나 서버 없이 대화상자만 띄운다
+        sys.argv = ["pick-folder", argv[1], argv[2]]
+        sys.stdout = open(1, "w", encoding="utf-8", closefd=False)  # --noconsole exe 는 sys.stdout 이 None 이라 파이프(1번)를 직접 연다
+        exec(_PICK_FOLDER_CODE, {})
+        sys.stdout.flush()
+        return 0
     applog.setup(core.log_path())
     if "--background-check" in argv:
         return _background(argv)

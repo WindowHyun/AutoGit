@@ -164,12 +164,18 @@ def background_check(notify_fn: Callable[[str, str], None] | None = notify) -> d
     state = core.read_json(state_path(), {})
     seen = state.get("notified", {})
     fresh = [s for s in behind if seen.get(s.path) != s.base_sha]
-    state.update(notified={s.path: s.base_sha for s in behind}, last_check=time.strftime("%Y-%m-%d %H:%M:%S"))
-    core.write_json(state_path(), state)
-
-    if fresh and notify_fn:
-        names = ", ".join(f"{s.name}(+{s.behind})" for s in fresh[:4]) + (f" 외 {len(fresh) - 4}개" if len(fresh) > 4 else "")
-        notify_fn(f"AutoGit: 업데이트 필요한 저장소 {len(fresh)}개", f"{names}\n클릭하면 AutoGit 을 엽니다.")
+    notified = {s.path: s.base_sha for s in behind}
+    try:
+        if fresh and notify_fn:
+            names = ", ".join(f"{s.name}(+{s.behind})" for s in fresh[:4]) + (f" 외 {len(fresh) - 4}개" if len(fresh) > 4 else "")
+            notify_fn(f"AutoGit: 업데이트 필요한 저장소 {len(fresh)}개", f"{names}\n클릭하면 AutoGit 을 엽니다.")
+    except Exception:
+        for s in fresh:  # 알림이 실패했으면 '알렸다'고 기록하지 않아 다음 확인 때 다시 알린다
+            notified.pop(s.path, None)
+        raise
+    finally:
+        state.update(notified=notified, last_check=time.strftime("%Y-%m-%d %H:%M:%S"))
+        core.write_json(state_path(), state)
     return {"checked": len(results), "behind": [s.name for s in behind], "notified": [s.name for s in fresh]}
 
 

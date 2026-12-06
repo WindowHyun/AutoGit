@@ -363,6 +363,20 @@ class FlowTests(ApiCase):
         self.assertEqual(sorted(core.load_config()["repos"]), sorted(found))
         self.assertFalse(self.get("state")[1]["scan"]["active"])
 
+    def test_scan_keeps_repos_added_outside_the_scanned_roots(self):
+        import tempfile
+        self.start()
+        other = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(other.cleanup)
+        outside = Path(other.name) / "outside"
+        run(other.name, "clone", str(self.remote), str(outside))
+        self.engine.add_repos([str(outside)])
+        self.wait_idle()
+        self.assertEqual(self.post("scan")[0], 200)
+        self.wait_idle()
+        self.assertIn(str(outside), {r["path"] for r in self.get("state")[1]["rows"]})
+        self.assertIn(str(outside), core.load_config()["repos"])
+
     def test_add_root_scans_only_that_folder_and_merges(self):
         self.start()
         extra = Path(self._tmp.name) / "extra"

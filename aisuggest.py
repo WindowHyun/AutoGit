@@ -244,14 +244,24 @@ _SECRETS = re.compile(
 _KIND_LABEL = {"mod": "수정", "new": "추가", "del": "삭제", "ren": "이름 변경"}
 
 
+_PEM_BEGIN = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
+_PEM_END = re.compile(r"-----END [A-Z ]*PRIVATE KEY-----")
+
+
 def redact(text: str) -> tuple[str, int]:
-    """비밀로 보이는 줄은 내용을 가리고(앞의 +/- 표시만 남김), URL 속 인증 정보도 가린다. (결과, 가린 줄 수)"""
-    out, n = [], 0
+    """비밀로 보이는 줄은 내용을 가리고(앞의 +/- 표시만 남김), URL 속 인증 정보도 가린다. (결과, 가린 줄 수)
+
+    개인 키(PEM)는 BEGIN 부터 END 까지 본문 줄도 모두 가린다."""
+    out, n, in_key = [], 0, False
     for line in text.split("\n"):
         line = core._URL_CRED.sub(r"\1***@", line)
-        if _SECRETS.search(line):
+        if in_key or _SECRETS.search(line):
             out.append((line[:1] if line[:1] in "+- " else "") + "[비밀로 보이는 줄 — 가림]")
             n += 1
+            if _PEM_BEGIN.search(line):
+                in_key = True
+            if in_key and _PEM_END.search(line):
+                in_key = False
         else:
             out.append(line)
     return "\n".join(out), n
@@ -266,7 +276,7 @@ def _new_file_text(repo: str, rel: str) -> str:
     try:
         if p.is_symlink():
             return "(심볼릭 링크)"
-        if not str(p.resolve()).startswith(str(Path(repo).resolve())):
+        if not p.resolve().is_relative_to(Path(repo).resolve()):
             return "(저장소 밖의 파일)"
         data = p.read_bytes()[:MAX_READ]
     except OSError:

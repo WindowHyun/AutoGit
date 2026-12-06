@@ -73,6 +73,17 @@ class BackgroundCheckTests(RepoCase):
         self.assertEqual(self.check()["notified"], ["local"])  # 새 커밋 → 다시 알림
         self.assertEqual(len(self.sent), 2)
 
+    def test_failed_notification_is_retried_next_time(self):
+        self.push_upstream()
+
+        def boom(title, msg):
+            raise RuntimeError("알림 실패")
+
+        with self.assertRaises(RuntimeError):
+            winint.background_check(boom)
+        self.assertEqual(self.check()["notified"], ["local"])  # 알리지 못했으니 다시 알린다
+        self.assertEqual(len(self.sent), 1)
+
     def test_no_notice_after_user_updates(self):
         self.push_upstream()
         self.check()

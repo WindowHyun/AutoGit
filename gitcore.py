@@ -137,23 +137,64 @@ def _nohooks_dir() -> str:
     return str(CONFIG_PATH.parent / "nohooks")  # 일부러 만들지 않는다: 없는 폴더 = 훅 없음
 
 
-def git_command(repo: str | Path | None, *args: str, hooks: bool = False) -> list[str]:
-    """실행할 git 명령줄. hooks=False(기본)이면 저장소의 훅도 실행하지 않는다(읽기 전용 점검용)."""
+# git status/diff 는 '작업 폴더 파일을 index 와 비교'하려고 저장소 설정의 clean 필터(와 textconv/외부 diff)를 실행한다.
+_EXEC_KEYS = r"^(filter\..+\.(clean|smudge|process)|diff\..+\.(textconv|command))$"
+_LFS_FILTER = re.compile(r"^git[- ]lfs (clean|smudge|filter-process)(?: --skip)?(?: -- %f)?$")  # 흔한 정상 설정(Git LFS)은 그대로 둔다
+_exec_cache: dict[str, tuple[int, list[str]]] = {}
+_exec_lock = threading.Lock()
+
+
+def _repo_exec_overrides(repo: str) -> list[str]:
+    """저장소 '안' 설정에 든 필터·textconv·외부 diff 명령을 무력화하는 `-c` 옵션(읽기 전용 점검용).
+
+    사용자의 전역/시스템 값이 있으면 그 값으로, 없으면 비운다. .git/config 가 바뀌면(mtime) 다시 읽는다."""
+    key = os.path.normcase(os.path.abspath(repo))
+    try:
+        stamp = (Path(repo) / ".git" / "config").stat().st_mtime_ns
+    except OSError:
+        stamp = None  # .git 이 파일(worktree/submodule)이면 캐시하지 않고 매번 읽는다
+    if stamp is not None:
+        with _exec_lock:
+            hit = _exec_cache.get(key)
+        if hit and hit[0] == stamp:
+            return hit[1]
+    code, out, _ = run_cmd(["git", "--no-optional-locks", "-C", repo, "config", "--local", "--includes", "--null", "--get-regexp", _EXEC_KEYS], timeout=15)
+    args: list[str] = []
+    for rec in out.split("\0") if code == 0 else []:
+        name, _, value = rec.partition("\n")
+        if not name or _LFS_FILTER.match(value.strip()):
+            continue
+        outer = _outer_config_values(name)
+        args += ["-c", f"{name}={outer[-1] if outer else ''}"]
+        if name.startswith("filter.") and not outer:  # required=true 인데 명령이 비면 git 이 오류로 멈춘다
+            args += ["-c", name.rsplit(".", 1)[0] + ".required=false"]
+    if stamp is not None:
+        with _exec_lock:
+            _exec_cache[key] = (stamp, args)
+    return args
+
+
+def git_command(repo: str | Path | None, *args: str, hooks: bool = False, trusted: bool = False) -> list[str]:
+    """실행할 git 명령줄. hooks=False(기본)이면 저장소의 훅도, 저장소 설정의 필터 명령도 실행하지 않는다(읽기 전용 점검용).
+
+    trusted=True 는 훅 없이 파일 내용을 바꾸는 사용자 요청 작업(스테이징·되돌리기)용: 평소 git 처럼 필터를 적용해야 내용이 달라지지 않는다."""
     # --no-optional-locks: git status 의 index 갱신을 막는다(git diff 는 이 옵션으로도 안 막혀서 _git_diff 가 따로 처리)
     cmd =["git", "--no-optional-locks", "-c", "core.quotepath=off", *_hardening()[0]]
     if not hooks:
         cmd += ["-c", f"core.hooksPath={_nohooks_dir()}"]
+        if repo is not None and not trusted:
+            cmd += _repo_exec_overrides(str(repo))
     if repo is not None:
         cmd += ["-C", str(repo)]
     return cmd + list(args)
 
 
 def git(repo: str | Path | None, *args: str, timeout: int = 60, hooks: bool = False, env: dict | None = None,
-        input_bytes: bytes | None = None) -> tuple[int, str, str]:
+        input_bytes: bytes | None = None, trusted: bool = False) -> tuple[int, str, str]:
     """repo 폴더에서 git 실행. repo 가 None 이면 현재 폴더 기준(clone 등).
 
     hooks=True 는 사용자가 직접 요청한 변경 작업(병합·브랜치 전환·커밋·푸시)에만 쓴다 — 평소 git 을 쓸 때와 같이 훅이 돈다."""
-    return run_cmd(git_command(repo, *args, hooks=hooks), timeout, env={**_hardening()[1], **(env or {})}, input_bytes=input_bytes)
+    return run_cmd(git_command(repo, *args, hooks=hooks, trusted=trusted), timeout, env={**_hardening()[1], **(env or {})}, input_bytes=input_bytes)
 
 
 def _git_diff(path: str, *args: str, timeout: int = 60) -> tuple[int, str, str]:
@@ -649,7 +690,7 @@ def commit_changes(path: str | Path, files: list[str], message: str) -> UpdateRe
     specs = list(dict.fromkeys(p for e in picked for p in (e["path"], e["orig"]) if p))
     to_add = [e["path"] for e in picked if e["x"] == "?" or e["y"] != " "]  # 작업 폴더에만 있는 변경(이미 스테이징된 건 불필요)
     if to_add:
-        code, out, err = git(path, "add", "--pathspec-from-file=-", "--pathspec-file-nul", input_bytes=_pathspecs(to_add), env=_LITERAL)
+        code, out, err = git(path, "add", "--pathspec-from-file=-", "--pathspec-file-nul", input_bytes=_pathspecs(to_add), env=_LITERAL, trusted=True)
         if code != 0:
             return UpdateResult(False, f"파일을 스테이징하지 못했어요: {_why(out, err)}", check_repo(path, fetch=False))
     code, out, err = git(path, "commit", "-m", msg, "--cleanup=whitespace", "--only", "--pathspec-from-file=-", "--pathspec-file-nul",
@@ -657,7 +698,7 @@ def commit_changes(path: str | Path, files: list[str], message: str) -> UpdateRe
     if code != 0:
         fresh_unstage = [e["path"] for e in picked if e["x"] in " ?"]  # 이 작업이 스테이징한 것만 원상 복구
         if fresh_unstage:
-            git(path, "reset", "-q", "--pathspec-from-file=-", "--pathspec-file-nul", input_bytes=_pathspecs(fresh_unstage), env=_LITERAL)
+            git(path, "reset", "-q", "--pathspec-from-file=-", "--pathspec-file-nul", input_bytes=_pathspecs(fresh_unstage), env=_LITERAL, trusted=True)
         return UpdateResult(False, f"커밋하지 못했어요: {_why(out, err)}", check_repo(path, fetch=False))
 
     new = git(path, "rev-parse", "HEAD")[1]
@@ -995,9 +1036,12 @@ def _mark_undone(entry_id: int) -> None:
         write_json(history_path(), items)
 
 
-def can_undo(entry: dict) -> tuple[bool, str]:
-    """기록된 최신화를 되돌릴 수 있는지: 그 뒤로 브랜치가 더 움직이지 않았어야 한다."""
+def can_undo(entry: dict, memo: dict | None = None) -> tuple[bool, str]:
+    """기록된 최신화를 되돌릴 수 있는지: 그 뒤로 브랜치가 더 움직이지 않았어야 한다.
+
+    memo: 같은 저장소의 이력 여러 개를 한꺼번에 확인할 때 현재 브랜치·HEAD 조회를 공유해 git 실행 수를 줄인다."""
     path = entry["path"]
+    memo = {} if memo is None else memo
     if entry.get("undone"):
         return False, "이미 되돌렸습니다"
     if entry["kind"] == "push":
@@ -1008,9 +1052,12 @@ def can_undo(entry: dict) -> tuple[bool, str]:
         return False, "저장소의 첫 커밋은 되돌리지 않아요"
     if not os.path.isdir(path):
         return False, "폴더가 없습니다"
-    if _current_branch(path) != entry["branch"]:
+    if ("branch", path) not in memo:
+        memo["branch", path] = _current_branch(path)
+        memo["head", path] = git(path, "rev-parse", "HEAD")[1]
+    if memo["branch", path] != entry["branch"]:
         return False, f"현재 브랜치가 '{entry['branch']}' 이(가) 아닙니다"
-    if git(path, "rev-parse", "HEAD")[1] != entry["to"]:
+    if memo["head", path] != entry["to"]:
         return False, "그 이후에 커밋이나 이동이 있어 되돌릴 수 없습니다"
     # 내가 만든 커밋·병합은 아직 푸시 전일 때만 되돌린다(푸시된 걸 되돌리면 원격과 어긋난다)
     if entry["kind"] in ("commit", "merge") and git(path, "branch", "-r", "--contains", entry["to"])[1].strip():
@@ -1026,7 +1073,7 @@ def undo_update(entry: dict) -> UpdateResult:
     path = entry["path"]
     if entry["from"] != entry["to"]:
         # 커밋 취소는 --soft: 커밋했던 변경이 스테이징된 채 그대로 남는다. 나머지는 --keep: 커밋 안 한 로컬 수정 보존
-        code, out, err = git(path, "reset", "--soft" if entry["kind"] == "commit" else "--keep", entry["from"])
+        code, out, err = git(path, "reset", "--soft" if entry["kind"] == "commit" else "--keep", entry["from"], trusted=True)
         if code != 0:
             return UpdateResult(False, f"로컬 수정과 충돌해 되돌리지 못했습니다: {short_err(err or out)}", check_repo(path, fetch=False))
     msg = f"'{entry['branch']}' 을(를) {entry['from'][:7]} 로 되돌렸습니다."

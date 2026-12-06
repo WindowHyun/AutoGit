@@ -495,6 +495,14 @@ class ContextTests(AiCase):
         self.assertIn("task-description", text)
         self.assertIn("self.next_token()", text)
 
+    def test_private_key_body_lines_are_redacted_until_end_marker(self):
+        pem = "+-----BEGIN RSA PRIVATE KEY-----\n+MIIEowIBAAKCAQEAxyz123\n+abcdefABCDEF0123456789\n+-----END RSA PRIVATE KEY-----\n+x = 1\n"
+        text, n = ai.redact(pem)
+        self.assertNotIn("MIIEow", text)
+        self.assertNotIn("abcdefABCDEF", text)
+        self.assertEqual(n, 4)
+        self.assertIn("+x = 1", text)  # END 뒤의 평범한 줄은 그대로
+
     def test_binary_new_file_is_not_sent(self):
         (Path(self.local) / "blob.bin").write_bytes(b"\x00\x01\x02binary")
         ctx, _ = ai.build_context(str(self.local), ["blob.bin"])

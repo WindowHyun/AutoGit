@@ -265,6 +265,42 @@ class RobustnessTests(RepoCase):
         core.check_repo(self.local, fetch=False)
         self.assertFalse(marker.exists())
 
+    def _evil_filter(self, marker):
+        write(self.local, ".gitattributes", "*.txt filter=evil\n")
+        run(self.local, "config", "filter.evil.clean", f"sh -c 'echo ran > {self.sh(marker)}; cat'")
+        write(self.local, "a.txt", "changed content that differs in size\n")  # index 와 stat 이 달라야 git 이 필터를 돌려 비교한다
+
+    def test_repo_clean_filter_is_not_executed_by_checks(self):
+        marker = self.marker("filter.txt")
+        self._evil_filter(marker)
+        subprocess.run(["git", "-C", str(self.local), "status", "-s"], capture_output=True)
+        self.assertTrue(marker.exists(), "기준선: 보호 없이 git status 를 돌리면 저장소의 clean 필터가 실행돼야 한다")
+        marker.unlink()
+        st = core.check_repo(self.local, fetch=False)
+        self.assertNotEqual(st.state, "error")
+        self.assertFalse(marker.exists())
+        self.assertEqual(st.dirty, 1)  # 필터를 비워도 수정 감지는 그대로
+        self.assertFalse(marker.exists())
+        self.assertTrue(core.file_diff(str(self.local), st.base, "a.txt"))
+        self.assertFalse(marker.exists())
+
+    def test_user_requested_staging_still_applies_filters(self):
+        marker = self.marker("filter-add.txt")
+        self._evil_filter(marker)
+        run(self.local, "config", "user.name", "t")
+        run(self.local, "config", "user.email", "t@t")
+        self.assertTrue(core.commit_changes(self.local, ["a.txt"], "msg").ok)
+        self.assertTrue(marker.exists(), "사용자가 누른 커밋(git add)은 평소 git 처럼 필터를 적용한다")
+
+    def test_git_lfs_filter_in_repo_config_is_left_alone(self):
+        run(self.local, "config", "filter.lfs.clean", "git-lfs clean -- %f")
+        run(self.local, "config", "filter.lfs.smudge", "git-lfs smudge -- %f")
+        run(self.local, "config", "filter.lfs.process", "git-lfs filter-process")
+        run(self.local, "config", "filter.bad.clean", "calc.exe")
+        args = core._repo_exec_overrides(str(self.local))
+        self.assertIn("filter.bad.clean=", args)
+        self.assertFalse([a for a in args if "filter.lfs" in a])
+
     def test_repo_credential_helper_is_ignored_but_global_helpers_are_kept(self):
         marker = self.marker("cred.txt")
         run(self.local, "config", "credential.helper", f"!echo ran > {self.sh(marker)} #")
